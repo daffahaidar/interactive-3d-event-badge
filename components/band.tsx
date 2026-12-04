@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { use, useEffect, useRef, useState } from "react";
 import { useFrame, ReactThreeFiber } from "@react-three/fiber";
-import { useGLTF, useTexture, Text } from "@react-three/drei";
+import { useGLTF } from "@react-three/drei";
 import {
   BallCollider,
   CuboidCollider,
@@ -19,18 +19,338 @@ const segmentProps = {
   linearDamping: 2,
 } as const;
 
-// Card skin: same UV layout as card.glb's own texture (front = left half, back = right half).
-// No file → plain white card.
-let cardSkin: Promise<THREE.Texture | null> | undefined;
-const loadCardSkin = () =>
-  (cardSkin ??= new THREE.TextureLoader()
-    .loadAsync("/assets/images/card_texture.png")
-    .then((t) => {
-      t.flipY = false; // glTF UV convention
-      t.anisotropy = 16;
-      return t;
-    })
-    .catch(() => null));
+/** Artwork the card and lanyard are drawn from at runtime. Any of it can be left out. */
+export type BadgeArt = {
+  /** Card background on both sides, cropped to fill. Without it the card is plain white. */
+  cardBackground?: string;
+  /** Logo (light, transparent background): ribbons on the card front, card back, lanyard. */
+  logo?: string;
+  /** Portrait with a transparent background, standing on the bottom edge of the card front. */
+  photo?: string;
+  /** Lanyard fabric, cropped to its middle so a vignette doesn't show. */
+  lanyardFabric?: string;
+  /** Name plate on the card front. */
+  name?: string;
+  /** Name plate on the card front. */
+  role?: string;
+  /** Big headline at the top of the card front, one word per line. Defaults to `role`. */
+  title?: string;
+  /** Under the logo on the back of the card. Defaults to `role`. */
+  backText?: string;
+};
+
+// `use()` needs the same promise on every render, so each load and drawing is made once per input.
+const cache = new Map<string, Promise<unknown>>();
+const once = <T,>(key: string, make: () => Promise<T>) => {
+  if (!cache.has(key)) cache.set(key, make());
+  return cache.get(key) as Promise<T>;
+};
+
+type Img = HTMLImageElement | null;
+// A missing or broken image just leaves its layer out.
+const loadImage = (src?: string): Promise<Img> =>
+  src
+    ? once(src, () => {
+        const img = new Image();
+        img.src = src;
+        return img.decode().then(
+          () => img,
+          () => (console.warn(`Badge: could not load ${src}`), null),
+        );
+      })
+    : Promise.resolve(null);
+
+function canvas2d(width: number, height: number) {
+  const canvas = Object.assign(document.createElement("canvas"), {
+    width,
+    height,
+  });
+  const ctx = canvas.getContext("2d")!;
+  ctx.imageSmoothingQuality = "high"; // big source images (the logo) are shrunk a lot
+  return ctx;
+}
+
+/** Scales img to fill the box, cropping the overflow evenly; zoom > 1 crops further in. */
+function cover(
+  ctx: CanvasRenderingContext2D,
+  img: Img,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  zoom = 1,
+) {
+  if (!img) return;
+  const s = Math.max(w / img.width, h / img.height) * zoom;
+  const [sw, sh] = [w / s, h / s];
+  ctx.drawImage(img, (img.width - sw) / 2, (img.height - sh) / 2, sw, sh, x, y, w, h);
+}
+
+/** Scales img to fit inside the box, centred across; alignY 0 = top, 0.5 = middle, 1 = bottom. */
+function contain(
+  ctx: CanvasRenderingContext2D,
+  img: Img,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  alignY = 0.5,
+) {
+  if (!img) return;
+  const s = Math.min(w / img.width, h / img.height);
+  const [dw, dh] = [img.width * s, img.height * s];
+  ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) * alignY, dw, dh);
+}
+
+/** One line of white text, vertically centred on y and shrunk if it's wider than maxWidth. */
+function text(
+  ctx: CanvasRenderingContext2D,
+  str: string | undefined,
+  x: number,
+  y: number,
+  { font, weight, size, maxWidth, align = "left" }: {
+    font: string;
+    weight: number;
+    size: number;
+    maxWidth: number;
+    align?: CanvasTextAlign;
+  },
+) {
+  if (!str) return;
+  ctx.font = `${weight} ${size}px ${font}`;
+  const width = ctx.measureText(str).width;
+  if (width > maxWidth) ctx.font = `${weight} ${(size * maxWidth) / width}px ${font}`;
+  Object.assign(ctx, { textAlign: align, textBaseline: "middle", fillStyle: "#fff" });
+  ctx.fillText(str, x, y);
+}
+
+// card.glb's UVs: front = u 0–0.5, back = u 0.5–1, both upright from v 0 (top) to v ≈ 0.757
+// (bottom). The canvas holds just that strip (repeat.y stretches it over v 0–0.757), and each side
+// is 1024 × 1430 px, the card's own 0.716 ratio, so artwork keeps its proportions.
+// The hook covers the top 12 % of the middle of the card: keep artwork below it.
+const CARD_V = 0.757;
+const SIDE_W = 1024;
+const SIDE_H = 1430;
+
+/** Halftone dots over the card front, fading in toward the bottom. */
+function dots(ctx: CanvasRenderingContext2D) {
+  const gap = 22;
+  ctx.fillStyle = "#fff";
+  for (let row = 0, y = 0; y < SIDE_H; row++, y += gap) {
+    const alpha = 0.14 * ((y / SIDE_H - 0.35) / 0.65);
+    if (alpha <= 0) continue;
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    for (let x = row % 2 ? gap / 2 : 0; x < SIDE_W; x += gap) {
+      ctx.moveTo(x + 2.5, y);
+      ctx.arc(x, y, 2.5, 0, 2 * Math.PI);
+    }
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/** Big tilted headline, one word per line, in grey gradient letters. */
+function headline(ctx: CanvasRenderingContext2D, str: string | undefined, font: string) {
+  const lines = str?.toUpperCase().split(/\s+/).filter(Boolean) ?? [];
+  if (!lines.length) return;
+  ctx.font = `100px ${font}`;
+  const cap = ctx.measureText("H").actualBoundingBoxAscent / 100; // cap height per px of size
+  const widest = Math.max(...lines.map((l) => ctx.measureText(l).width / 100));
+  // as wide as 86 % of the card, but all lines together no taller than 30 % of it
+  const size = Math.min((0.86 * SIDE_W) / widest, (0.3 * SIDE_H) / (lines.length * cap * 1.06));
+  const [capH, step] = [cap * size, cap * size * 1.06];
+
+  ctx.save();
+  ctx.translate(SIDE_W / 2, 0.15 * SIDE_H + (lines.length * step) / 2);
+  ctx.rotate(-0.07);
+  Object.assign(ctx, {
+    font: `${size}px ${font}`,
+    textAlign: "center",
+    textBaseline: "alphabetic",
+    shadowColor: "rgba(0, 0, 0, 0.5)",
+    shadowBlur: 30,
+    shadowOffsetY: 12,
+  });
+  lines.forEach((line, i) => {
+    const baseline = (-lines.length * step) / 2 + capH + i * step;
+    const fill = ctx.createLinearGradient(0, baseline - capH, 0, baseline);
+    fill.addColorStop(0, "#ededed");
+    fill.addColorStop(1, "#777");
+    ctx.fillStyle = fill;
+    ctx.fillText(line, 0, baseline);
+  });
+  ctx.restore();
+}
+
+/** A tape across the card front, centred at height y, with the logo repeated along it. */
+function ribbon(
+  ctx: CanvasRenderingContext2D,
+  logo: Img,
+  y: number,
+  angle: number,
+  [from, to]: [string, string],
+  shift: number, // 0–1: where the row of logos starts, so the two ribbons don't line up
+) {
+  const [length, thick] = [1.6 * SIDE_W, 0.1 * SIDE_W];
+  ctx.save();
+  ctx.translate(SIDE_W / 2, y);
+  ctx.rotate(angle);
+  const fill = ctx.createLinearGradient(-SIDE_W / 2, 0, SIDE_W / 2, 0);
+  fill.addColorStop(0, from);
+  fill.addColorStop(1, to);
+  Object.assign(ctx, {
+    fillStyle: fill,
+    shadowColor: "rgba(0, 0, 0, 0.45)",
+    shadowBlur: 30,
+    shadowOffsetY: 10,
+  });
+  ctx.fillRect(-length / 2, -thick / 2, length, thick);
+  ctx.shadowColor = "transparent";
+  // thin light edges, so the tape's outline still shows where it is as dark as the card
+  const edge = 4;
+  ctx.fillStyle = "rgba(255, 255, 255, 0.3)";
+  ctx.fillRect(-length / 2, -thick / 2, length, edge);
+  ctx.fillRect(-length / 2, thick / 2 - edge, length, edge);
+  if (logo) {
+    const h = 0.5 * thick;
+    const w = (h * logo.width) / logo.height;
+    const stepX = w + 0.8 * thick;
+    for (let x = -length / 2 - shift * stepX; x < length / 2; x += stepX)
+      ctx.drawImage(logo, x, -h / 2, w, h);
+  }
+  ctx.restore();
+}
+
+/** Dark glass plate at the bottom of the card front: name, then role in a lighter bar. */
+function namePlate(
+  ctx: CanvasRenderingContext2D,
+  name: string | undefined,
+  role: string | undefined,
+  font: string,
+) {
+  if (!name && !role) return;
+  const [w, h] = [0.82 * SIDE_W, 0.235 * SIDE_W];
+  const [x, y] = [(SIDE_W - w) / 2, 0.965 * SIDE_H - h];
+  const pad = 0.07 * w;
+
+  ctx.save();
+  const glass = ctx.createLinearGradient(0, y, 0, y + h);
+  glass.addColorStop(0, "rgba(34, 34, 34, 0.94)");
+  glass.addColorStop(1, "rgba(6, 6, 6, 0.96)");
+  Object.assign(ctx, {
+    fillStyle: glass,
+    strokeStyle: "rgba(235, 235, 235, 0.85)",
+    lineWidth: 3,
+    shadowColor: "rgba(0, 0, 0, 0.5)",
+    shadowBlur: 40,
+    shadowOffsetY: 12,
+  });
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 22);
+  ctx.fill();
+  ctx.shadowColor = "transparent";
+  ctx.stroke();
+
+  const bar = { x: x + 0.025 * w, y: y + 0.54 * h, w: 0.95 * w, h: 0.34 * h };
+  ctx.fillStyle = "rgba(255, 255, 255, 0.16)";
+  ctx.beginPath();
+  ctx.roundRect(bar.x, bar.y, bar.w, bar.h, 10);
+  ctx.fill();
+  ctx.restore();
+
+  const maxWidth = w - 2 * pad;
+  text(ctx, name?.toUpperCase(), x + pad, y + 0.29 * h, { font, weight: 700, size: 0.058 * SIDE_W, maxWidth });
+  text(ctx, role?.toUpperCase(), x + pad, bar.y + bar.h / 2, { font, weight: 400, size: 0.036 * SIDE_W, maxWidth });
+}
+
+/** Font family behind one of the CSS variables app/layout.tsx sets, loaded and ready to draw. */
+async function cssFont(variable: string, weights: number[]) {
+  const family = getComputedStyle(document.body).getPropertyValue(variable).trim() || "sans-serif";
+  await Promise.all(weights.map((w) => document.fonts.load(`${w} 16px ${family}`))).catch(() => {});
+  return family;
+}
+
+const cardSkin = ({
+  cardBackground,
+  logo,
+  photo,
+  name,
+  role,
+  title = role,
+  backText = role,
+}: BadgeArt) =>
+  once(`card:${JSON.stringify([cardBackground, logo, photo, name, role, title, backText])}`, async () => {
+    const [[bg, logoImg, photoImg], anton, poppins] = await Promise.all([
+      Promise.all([cardBackground, logo, photo].map(loadImage)),
+      cssFont("--font-anton", [400]),
+      cssFont("--font-poppins", [400, 700]),
+    ]);
+
+    const ctx = canvas2d(SIDE_W * 2, SIDE_H);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, SIDE_W * 2, SIDE_H);
+    cover(ctx, bg, 0, 0, SIDE_W, SIDE_H);
+    cover(ctx, bg, SIDE_W, 0, SIDE_W, SIDE_H);
+
+    // Front, back to front. Clipped, or the ribbons would run onto the back.
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, SIDE_W, SIDE_H);
+    ctx.clip();
+    dots(ctx);
+    headline(ctx, title, anton);
+    ribbon(ctx, logoImg, 0.585 * SIDE_H, -0.085, ["#050505", "#3d3d3d"], 0.3); // behind the photo
+    contain(ctx, photoImg, 0.18 * SIDE_W, 0.16 * SIDE_H, 0.84 * SIDE_W, 0.84 * SIDE_H, 1);
+    ribbon(ctx, logoImg, 0.76 * SIDE_H, 0.21, ["#3d3d3d", "#050505"], 0.75); // in front of it
+    namePlate(ctx, name, role, poppins);
+    ctx.restore();
+
+    // Back
+    contain(ctx, logoImg, 1.12 * SIDE_W, 0.4 * SIDE_H, 0.76 * SIDE_W, 0.2 * SIDE_H);
+    text(ctx, backText, 1.5 * SIDE_W, 0.86 * SIDE_H, {
+      font: poppins,
+      weight: 700,
+      size: 0.045 * SIDE_H,
+      maxWidth: 0.9 * SIDE_W,
+      align: "center",
+    });
+
+    const t = new THREE.CanvasTexture(ctx.canvas);
+    t.flipY = false; // glTF UV convention
+    t.repeat.y = 1 / CARD_V;
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 16;
+    return t;
+  });
+
+// Lanyard print: its width runs along the band (left edge toward the neck) and it repeats 3x.
+// The fabric is mirrored in the right half so the repeats join without a seam, and the logo stays
+// clear of PRINT_GAP, the spot under the rivet.
+const PRINT_W = 1024;
+const PRINT_H = 256;
+
+const lanyardPrint = ({ lanyardFabric, logo }: BadgeArt) =>
+  once(`lanyard:${JSON.stringify([lanyardFabric, logo])}`, async () => {
+    const [fabric, logoImg] = await Promise.all([lanyardFabric, logo].map(loadImage));
+
+    const ctx = canvas2d(PRINT_W, PRINT_H);
+    ctx.fillStyle = "#111";
+    ctx.fillRect(0, 0, PRINT_W, PRINT_H);
+    cover(ctx, fabric, 0, 0, PRINT_W / 2, PRINT_H, 1.4);
+    ctx.save();
+    ctx.translate(PRINT_W, 0);
+    ctx.scale(-1, 1);
+    cover(ctx, fabric, 0, 0, PRINT_W / 2, PRINT_H, 1.4);
+    ctx.restore();
+    contain(ctx, logoImg, 0.03 * PRINT_W, 0.2 * PRINT_H, 0.57 * PRINT_W, 0.6 * PRINT_H);
+
+    const t = new THREE.CanvasTexture(ctx.canvas);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 16;
+    return t;
+  });
 
 // The band is a solid 3D strip rebuilt every frame, so it can twist with the card and loop through
 // the ring. Samples run from the stitched end of the loop, around the ring, then up the rope.
@@ -74,8 +394,8 @@ const RIVET_POSITION = new THREE.Vector3(
   1.3 + RIVET_RUN / 2,
   (0.0223 + 0.0282) / 2,
 );
-// Spot across tag_texture.png's width (0 = left edge, 1 = right edge) that sits under the rivet:
-// the middle of its blank gap, so the rivet isn't punched through the print.
+// Spot across the lanyard print's width (0 = left edge, 1 = right edge) that sits under the rivet:
+// in the blank gap after the logo, so the rivet isn't punched through it.
 const PRINT_GAP = 0.75;
 
 // Vertices per sample: [corner, normal from face (0) or side (1), normal sign, v]. Corners are
@@ -230,13 +550,11 @@ function updateRibbon(
 export default function Band({
   maxSpeed = 50,
   minSpeed = 10,
-  name,
+  ...art
 }: {
   maxSpeed?: number;
   minSpeed?: number;
-  /** Printed on the card front. Leave it out when card_texture.png already has the name. */
-  name?: string;
-}) {
+} & BadgeArt) {
   const fixed = useRef<RapierRigidBody>(null!);
   const j1 = useRef<RapierRigidBody>(null!);
   const j2 = useRef<RapierRigidBody>(null!);
@@ -252,11 +570,9 @@ export default function Band({
   const [dragged, drag] = useState<THREE.Vector3 | false>(false);
   const [hovered, hover] = useState(false);
 
-  const skin = use(loadCardSkin());
+  const skin = use(cardSkin(art));
+  const texture = use(lanyardPrint(art));
   const { nodes, materials } = useGLTF("/assets/3d/card.glb");
-  const texture = useTexture("/assets/images/tag_texture.png", (t) => {
-    t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  });
 
   const [curve] = useState(
     () =>
@@ -413,23 +729,6 @@ export default function Band({
                 metalness={0.65} // with page.tsx lighting, shows the photo at its own brightness
               />
             </mesh>
-            {name && (
-              <Text
-                position={[0, 0.1, 0.01]} // centred, on the crossed forearms
-                fontSize={0.06}
-                color="white"
-                // soft dark halo so the name stays readable over the bright parts of the photo
-                outlineWidth="6%"
-                outlineBlur="30%"
-                outlineColor="black"
-                outlineOpacity={0.55}
-                anchorX="center"
-                anchorY="middle"
-                font="https://fonts.gstatic.com/s/inter/v20/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuFuYMZg.ttf"
-              >
-                {name}
-              </Text>
-            )}
             <mesh
               // @ts-expect-error geometry/map are not declared?
               geometry={nodes.clip.geometry}

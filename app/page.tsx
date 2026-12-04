@@ -1,17 +1,11 @@
 "use client";
 import { NeutralToneMapping } from "three";
 import { Canvas } from "@react-three/fiber";
-import {
-  useGLTF,
-  useTexture,
-  Environment,
-  Lightformer,
-} from "@react-three/drei";
+import { useGLTF, Environment, Lightformer } from "@react-three/drei";
 import { Physics } from "@react-three/rapier";
 import Band from "@/components/band";
 
 useGLTF.preload("/assets/3d/card.glb");
-useTexture.preload("/assets/images/tag_texture.png");
 
 if (typeof window !== "undefined") {
   const originalWarn = console.warn;
@@ -49,7 +43,16 @@ export default function Register() {
             gravity={[0, -40, 0]}
             timeStep={1 / 60}
           >
-            <Band name="Daffa Haidar" />
+            <Band
+              name="Daffa Haidar N. Z."
+              role="Senior Software Engineer"
+              title="Software Engineer"
+              backText="Core Team"
+              photo="/assets/images/daffa.png"
+              logo="/assets/images/company-logo.png"
+              cardBackground="/assets/images/card-texture.avif"
+              lanyardFabric="/assets/images/lanyard-texture.jpg"
+            />
           </Physics>
           <Environment blur={0.75}>
             <Lightformer
