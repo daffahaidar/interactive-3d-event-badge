@@ -38,7 +38,9 @@ export default function Register() {
           camera={{ position: [0, 0, 13], fov: 25 }}
           // keeps texture colors true; the default ACES washed out the card photo
           gl={{ toneMapping: NeutralToneMapping }}
-          style={{ backgroundColor: "transparent" }}
+          // touch-action: none, or mobile browsers take a finger drag as a scroll/pull-to-refresh
+          // and cancel the pointer, so the card can't be dragged by touch
+          style={{ backgroundColor: "transparent", touchAction: "none" }}
         >
           <ambientLight intensity={Math.PI} />
           <Physics

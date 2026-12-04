@@ -290,6 +290,15 @@ export default function Band({
     return () => void (document.body.style.cursor = "auto");
   }, [hovered, dragged]);
 
+  // R3F doesn't pass pointercancel on to objects, so a touch the OS cancels (system gesture,
+  // incoming call...) would leave the card stuck following the last finger position.
+  useEffect(() => {
+    if (!dragged) return;
+    const release = () => drag(false);
+    window.addEventListener("pointercancel", release);
+    return () => window.removeEventListener("pointercancel", release);
+  }, [dragged]);
+
   useFrame((state, delta) => {
     if (
       !fixed.current ||
@@ -339,10 +348,20 @@ export default function Band({
       twist.current = updateRibbon(ribbon, curve, model.current, twist.current);
 
       // Torsion: a twisted band turns the card back; at rest it keeps the card facing the screen.
-      ang
-        .copy(card.current.angvel())
-        .addScaledVector(tangents[ATTACH], -TORSION * twist.current * delta);
-      card.current.setAngvel(ang, Math.abs(twist.current) > 0.05);
+      // delta is capped: the first frame after the tab was hidden spans the whole absence
+      // (minutes), and one kick that size spins the card hard enough to wind the band up.
+      // A sleeping card is left alone unless the twist is big enough to wake it: Rapier keeps
+      // velocity set on a sleeping body, so it would pile up and fling the card when next woken.
+      const wake = Math.abs(twist.current) > 0.05;
+      if (wake || !card.current.isSleeping()) {
+        ang
+          .copy(card.current.angvel())
+          .addScaledVector(
+            tangents[ATTACH],
+            -TORSION * twist.current * Math.min(delta, 0.1),
+          );
+        card.current.setAngvel(ang, wake);
+      }
     }
   });
 
